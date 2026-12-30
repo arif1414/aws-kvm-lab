@@ -38,6 +38,26 @@ AWS supports nested virtualization on virtual (non-bare-metal) instances such as
 
 ### Optional CLI checks and launch
 
+Before the first AWS CLI command, select the named profile that contains your AWS credentials. For the first run, create the local environment file from the example:
+
+```
+cp .env.example .env
+```
+
+Edit `.env` and set `AWS_PROFILE` to your configured AWS CLI profile. If you plan to use the Terraform automation later, also replace `TF_VAR_allowed_ssh_cidr` with your public IPv4 address followed by `/32`.
+
+Load the updated file from the `kvm-lab` project root:
+
+```
+source .env
+```
+
+Verify the selected profile before creating or changing resources:
+
+```
+aws sts get-caller-identity --profile "${AWS_PROFILE}"
+```
+
 Check that an instance type supports the feature:
 
 ```
@@ -49,20 +69,82 @@ aws ec2 describe-instance-types \
 
 The output should include `nested-virtualization`.
 
-Launch with the CLI (replace the placeholders):
+Generate the project-local SSH key pair using the paths from `.env`:
 
 ```
-aws ec2 run-instances \
-  --image-id <ami-id> \
-  --instance-type m7i.xlarge \
-  --cpu-options "NestedVirtualization=enabled" \
-  --key-name <your-key> \
-  --security-group-ids <sg-id> \
-  --block-device-mappings DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3} \
+bash scripts/create-key-pair.sh
+```
+
+Import its public key into EC2:
+
+```
+aws ec2 import-key-pair \
+  --key-name kvm-lab \
+  --public-key-material "fileb://${TF_VAR_public_key_path}" \
   --profile "${AWS_PROFILE}"
 ```
 
-The root device name varies by AMI, so check it in the console if the launch fails.
+If the `kvm-lab` EC2 key pair already exists, verify that it matches your local public key instead of importing it again. The private key remains only in the project-local `.ssh/` directory and is never uploaded to AWS.
+
+Use an existing public subnet and a security group that permits TCP port 22 only from your public `/32` CIDR. Replace the example subnet and security group IDs below.
+
+Resolve the latest official RHEL 9 AMI in the configured region:
+
+```
+AMI_ID="$(
+  aws ec2 describe-images \
+    --owners 309956199498 \
+    --filters \
+      "Name=name,Values=RHEL-9*_HVM-*-x86_64-*-Hourly2-GP3" \
+      "Name=architecture,Values=x86_64" \
+      "Name=root-device-type,Values=ebs" \
+    --query "sort_by(Images, &CreationDate)[-1].ImageId" \
+    --output text \
+    --profile "${AWS_PROFILE}"
+)"
+echo "${AMI_ID}"
+```
+
+Launch the instance and save its ID:
+
+```
+INSTANCE_ID="$(
+  aws ec2 run-instances \
+    --image-id "${AMI_ID}" \
+    --instance-type m7i.xlarge \
+    --cpu-options "NestedVirtualization=enabled" \
+    --key-name kvm-lab \
+    --subnet-id "subnet-REPLACE_ME" \
+    --security-group-ids "sg-REPLACE_ME" \
+    --associate-public-ip-address \
+    --metadata-options "HttpEndpoint=enabled,HttpTokens=required" \
+    --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' \
+    --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=kvm-lab}]' \
+    --query "Instances[0].InstanceId" \
+    --output text \
+    --profile "${AWS_PROFILE}"
+)"
+echo "${INSTANCE_ID}"
+```
+
+The root device name varies by AMI, so confirm it with `describe-images` or in the AMI catalog if the launch fails.
+
+Wait for both EC2 status checks and retrieve the public DNS name:
+
+```
+aws ec2 wait instance-status-ok \
+  --instance-ids "${INSTANCE_ID}" \
+  --profile "${AWS_PROFILE}"
+
+HOST_DNS="$(
+  aws ec2 describe-instances \
+    --instance-ids "${INSTANCE_ID}" \
+    --query "Reservations[0].Instances[0].PublicDnsName" \
+    --output text \
+    --profile "${AWS_PROFILE}"
+)"
+echo "${HOST_DNS}"
+```
 
 ### If the instance already exists
 
@@ -76,17 +158,42 @@ You can turn nested virtualization on after launch. The instance must be stopped
 CLI alternative (use your own instance ID and CPU values; an `m7i.xlarge` has 4 vCPUs, so 2 cores with 2 threads per core):
 
 ```
+aws ec2 stop-instances \
+  --instance-ids <instance-id> \
+  --profile "${AWS_PROFILE}"
+
+aws ec2 wait instance-stopped \
+  --instance-ids <instance-id> \
+  --profile "${AWS_PROFILE}"
+
 aws ec2 modify-instance-cpu-options \
   --instance-id <instance-id> \
   --core-count 2 \
   --threads-per-core 2 \
   --nested-virtualization enabled \
   --profile "${AWS_PROFILE}"
+
+aws ec2 start-instances \
+  --instance-ids <instance-id> \
+  --profile "${AWS_PROFILE}"
+
+aws ec2 wait instance-status-ok \
+  --instance-ids <instance-id> \
+  --profile "${AWS_PROFILE}"
 ```
 
 After the restart, your public IP address may have changed. Reconnect and run the check in section 5.
 
 ## 4. Connect to the instance
+
+If you launched through the CLI instructions above, use the project-local key:
+
+```
+chmod 600 "${TF_VAR_private_key_path}"
+ssh -i "${TF_VAR_private_key_path}" "ec2-user@${HOST_DNS}"
+```
+
+If you created and downloaded a `.pem` key through the console instead:
 
 ```
 chmod 400 mykey.pem
@@ -108,7 +215,7 @@ The first command should print a number above zero, and the second should show `
 
 ```
 sudo dnf update -y
-sudo dnf install -y qemu-kvm libvirt virt-install libvirt-client libguestfs-tools
+sudo dnf install -y qemu-kvm libvirt virt-install libvirt-client libguestfs-tools libvirt-daemon-config-network
 sudo systemctl enable --now libvirtd
 ```
 
@@ -131,10 +238,10 @@ Reconnect and validate the host:
 ls -l /dev/kvm
 sudo virt-host-validate qemu
 systemctl status libvirtd
-virsh list --all
+sudo virsh -c qemu:///system list --all
 ```
 
-Expected: `/dev/kvm` exists, most checks print PASS, and `virsh list --all` shows an empty table. Some WARN lines (for example about IOMMU) are normal on a cloud instance.
+Expected: `/dev/kvm` exists, most checks print PASS, and the system libvirt connection shows an empty table. Some WARN lines (for example about IOMMU) are normal on a cloud instance.
 
 ## 7. Check SELinux and firewalld
 
@@ -153,11 +260,13 @@ ls -Zd /var/lib/libvirt/images
 
 ## 8. Download a base image and create the VM disk
 
-You will use a cloud image that is already installed, so no installer is needed.
+You will use a preinstalled cloud image, so no interactive operating-system installer is needed.
 
 ```
 cd /var/lib/libvirt/images
 sudo curl -LO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+sudo curl -LO https://cloud-images.ubuntu.com/noble/current/SHA256SUMS
+grep 'noble-server-cloudimg-amd64.img$' SHA256SUMS | sha256sum -c -
 sudo qemu-img info noble-server-cloudimg-amd64.img
 ```
 
@@ -207,6 +316,15 @@ List valid OS variants and pick one that matches:
 osinfo-query os | grep -i ubuntu
 ```
 
+Ensure the default libvirt NAT network is active and starts with the host:
+
+```
+sudo virsh net-info default >/dev/null 2>&1 || \
+  sudo virsh net-define /usr/share/libvirt/networks/default.xml
+sudo virsh net-info default | grep -q "Active:.*yes" || sudo virsh net-start default
+sudo virsh net-autostart default
+```
+
 Create the VM:
 
 ```
@@ -245,26 +363,26 @@ If it fails the first time, wait another 30 seconds for cloud-init to finish.
 
 | Command | What it does |
 | --- | --- |
-| `virsh list --all` | Lists all VMs |
-| `virsh dominfo vm1` | Shows VM details |
-| `virsh shutdown vm1` | Clean shutdown |
-| `virsh start vm1` | Starts a VM |
-| `virsh reboot vm1` | Reboots a VM |
-| `virsh destroy vm1` | Force power off (not a delete) |
-| `virsh console vm1` | Serial console (press Ctrl and \] to exit) |
-| `virsh dumpxml vm1` | Shows the full VM definition |
-| `virsh autostart vm1` | Starts the VM at host boot |
-| `virsh domstats vm1` | Shows CPU, memory, disk and network counters |
+| `sudo virsh list --all` | Lists all VMs |
+| `sudo virsh dominfo vm1` | Shows VM details |
+| `sudo virsh shutdown vm1` | Clean shutdown |
+| `sudo virsh start vm1` | Starts a VM |
+| `sudo virsh reboot vm1` | Reboots a VM |
+| `sudo virsh destroy vm1` | Force power off (not a delete) |
+| `sudo virsh console vm1` | Serial console (press Ctrl and \] to exit) |
+| `sudo virsh dumpxml vm1` | Shows the full VM definition |
+| `sudo virsh autostart vm1` | Starts the VM at host boot |
+| `sudo virsh domstats vm1` | Shows CPU, memory, disk and network counters |
 
-Read the output of `virsh dumpxml vm1` once, and find the memory, vCPU count, disk and network sections.
+Read the output of `sudo virsh dumpxml vm1` once, and find the memory, vCPU count, disk and network sections.
 
 ## 12. Networking
 
 The default libvirt network is a NAT network on a virtual bridge called `virbr0`.
 
 ```
-virsh net-list --all
-virsh net-dumpxml default
+sudo virsh net-list --all
+sudo virsh net-dumpxml default
 ip addr show virbr0
 ```
 
@@ -281,8 +399,8 @@ ssh -J ec2-user@<host-public-ip> lab@<vm-ip>
 If the VM gets no IP address:
 
 ```
-virsh net-start default
-virsh net-autostart default
+sudo virsh net-start default
+sudo virsh net-autostart default
 ```
 
 ## 13. Storage operations
@@ -290,15 +408,15 @@ virsh net-autostart default
 **Snapshots**
 
 ```
-virsh snapshot-create-as vm1 snap1 --description "clean state"
-virsh snapshot-list vm1
+sudo virsh snapshot-create-as vm1 snap1 --description "clean state"
+sudo virsh snapshot-list vm1
 ```
 
 Inside the VM, make a change (for example `touch /tmp/after-snap`), then roll back:
 
 ```
-virsh snapshot-revert vm1 snap1
-virsh snapshot-delete vm1 snap1
+sudo virsh snapshot-revert vm1 snap1
+sudo virsh snapshot-delete vm1 snap1
 ```
 
 Snapshots are not backups. They live in the same qcow2 file.
@@ -307,7 +425,7 @@ Snapshots are not backups. They live in the same qcow2 file.
 
 ```
 sudo qemu-img create -f qcow2 /var/lib/libvirt/images/data1.qcow2 5G
-virsh attach-disk vm1 /var/lib/libvirt/images/data1.qcow2 vdb --driver qemu --subdriver qcow2 --persistent
+sudo virsh attach-disk vm1 /var/lib/libvirt/images/data1.qcow2 vdb --driver qemu --subdriver qcow2 --persistent
 ```
 
 In the VM, run `lsblk`, then format and mount it:
@@ -322,16 +440,54 @@ sudo mount /dev/vdb /mnt
 **Change resources**
 
 ```
-virsh setmem vm1 1G --live
-virsh dominfo vm1
-virsh vcpuinfo vm1
+sudo virsh setmem vm1 1G --live
+sudo virsh dominfo vm1
+sudo virsh vcpuinfo vm1
 ```
 
-Increasing the maximum memory or vCPUs needs a shutdown and `virsh setmaxmem` or `virsh setvcpus --config`.
+Increasing the maximum memory or vCPUs needs a shutdown and `sudo virsh setmaxmem` or `sudo virsh setvcpus --config`.
 
 **Clone-style second VM from the same base**
 
-Create `vm2.qcow2` as another overlay on the base image, make a copy of `user-data` with `hostname: vm2`, and run `virt-install` again with `--name vm2`. Confirm both VMs are running, then ping one from the other.
+Create another overlay and a separate cloud-init file:
+
+```
+sudo qemu-img create \
+  -f qcow2 \
+  -F qcow2 \
+  -b /var/lib/libvirt/images/noble-server-cloudimg-amd64.img \
+  /var/lib/libvirt/images/vm2.qcow2 \
+  20G
+
+sed 's/^hostname: vm1$/hostname: vm2/' \
+  "$HOME/lab/user-data" \
+  > "$HOME/lab/user-data-vm2"
+```
+
+Create `vm2`:
+
+```
+sudo virt-install \
+  --name vm2 \
+  --memory 2048 \
+  --vcpus 2 \
+  --disk path=/var/lib/libvirt/images/vm2.qcow2,format=qcow2 \
+  --import \
+  --os-variant ubuntu24.04 \
+  --network network=default \
+  --cloud-init user-data="$HOME/lab/user-data-vm2" \
+  --noautoconsole
+```
+
+Use the same supported Ubuntu OS variant selected for `vm1`. Confirm both guests are running and have DHCP leases:
+
+```
+sudo virsh list --all
+sudo virsh domifaddr vm1 --source lease
+sudo virsh domifaddr vm2 --source lease
+```
+
+Connect to one guest and ping the private address of the other.
 
 **Observe the host under load.** On the host, run `top` and notice the `qemu-kvm` processes, one per VM. That shows each VM is just a Linux process.
 
@@ -354,7 +510,7 @@ The `virsh`, `virt-install` and `qemu-img` commands are the same.
 | --- | --- |
 | `/dev/kvm` missing | Nested virtualization not enabled, or an unsupported instance type |
 | `Permission denied` using virsh | Not in the libvirt group, or you need to log out and back in |
-| VM has no IP | `virsh net-list --all`, then `virsh net-start default` |
+| VM has no IP | `sudo virsh net-list --all`, then `sudo virsh net-start default` |
 | VM won’t start | Read `/var/log/libvirt/qemu/vm1.log` and `journalctl -u libvirtd` |
 | Disk permission errors | `sudo ausearch -m avc -ts recent` for SELinux, then `restorecon -Rv` on the path |
 | Cannot SSH into the VM | Wait for cloud-init, check the public key in `user-data` and the VM IP |
@@ -363,13 +519,35 @@ The `virsh`, `virt-install` and `qemu-img` commands are the same.
 ## 17. Clean up
 
 ```
-virsh destroy vm1
-virsh undefine vm1 --remove-all-storage
-virsh destroy vm2
-virsh undefine vm2 --remove-all-storage
+sudo virsh destroy vm1
+sudo virsh undefine vm1 --remove-all-storage
+sudo virsh destroy vm2
+sudo virsh undefine vm2 --remove-all-storage
 ```
 
-Then in the AWS console, **stop** the instance to pause charges for compute (the EBS volume still costs a little), or **terminate** it to remove everything. Check that no volumes or Elastic IPs remain.
+Then in the AWS console, **stop** the instance to pause charges for compute (the EBS volume still costs a little), or **terminate** it to remove everything.
+
+If you launched with the CLI and still have `INSTANCE_ID` in the current shell, terminate the instance:
+
+```
+aws ec2 terminate-instances \
+  --instance-ids "${INSTANCE_ID}" \
+  --profile "${AWS_PROFILE}"
+
+aws ec2 wait instance-terminated \
+  --instance-ids "${INSTANCE_ID}" \
+  --profile "${AWS_PROFILE}"
+```
+
+Delete the EC2 key pair only if you imported it specifically for this lab and no other instance uses it:
+
+```
+aws ec2 delete-key-pair \
+  --key-name kvm-lab \
+  --profile "${AWS_PROFILE}"
+```
+
+Check that no manually created volumes, Elastic IPs, security groups or network resources remain.
 
 ## 18. Skills checklist
 
@@ -421,32 +599,41 @@ The script displays the Terraform plan and requires confirmation before creating
 
 ### Create the AWS infrastructure
 
-Find your current public IPv4 address and create the local environment file:
+Create the local environment file and find your current public IPv4 address:
 
 ```
-curl -4 https://checkip.amazonaws.com
 cp .env.example .env
+curl -4 https://checkip.amazonaws.com
 ```
 
-Edit `.env`, set the AWS credentials, replace `TF_VAR_allowed_ssh_cidr` with your address followed by `/32`, and adjust any other inputs. Load the environment, generate the configured SSH key pair, and deploy:
+Edit `.env`, set `AWS_PROFILE`, replace `TF_VAR_allowed_ssh_cidr` with your address followed by `/32`, and adjust any other inputs. From the `kvm-lab` project root, load the environment, verify the profile, generate the configured SSH key pair, and deploy:
 
 ```
 source .env
+aws sts get-caller-identity --profile "${AWS_PROFILE}"
 bash scripts/create-key-pair.sh
-cd terraform
-terraform init
-terraform plan
-terraform apply
+terraform -chdir=terraform init
+terraform -chdir=terraform plan
+terraform -chdir=terraform apply
 ```
 
-Terraform prints SSH and Ansible commands when the instance is ready. A public IPv4 address is assigned automatically and can change if the instance is stopped and started; another `terraform apply` refreshes the generated inventory.
+Terraform prints SSH and Ansible commands after creating the instance. Wait for both EC2 status checks before running Ansible:
+
+```
+aws ec2 wait instance-status-ok \
+  --instance-ids "$(terraform -chdir=terraform output -raw kvm_host_instance_id)" \
+  --profile "${AWS_PROFILE}"
+```
+
+A public IPv4 address is assigned automatically and can change if the instance is stopped and started; another `terraform -chdir=terraform apply` refreshes the generated inventory.
 
 ### Provision KVM and create both guests
 
-From the `ansible` directory:
+From the `kvm-lab` project root:
 
 ```
-ansible-playbook site.yml
+ansible -i ansible/inventory.ini kvm_hosts -m ping
+ansible-playbook -i ansible/inventory.ini ansible/site.yml
 ```
 
 The Ubuntu image download and first guest boots can take several minutes. The final tasks print the guest DHCP addresses. Re-running the playbook preserves existing VM disks and definitions and starts either VM if it was shut down.
@@ -454,7 +641,7 @@ The Ubuntu image download and first guest boots can take several minutes. The fi
 Connect to the host and verify the result:
 
 ```
-terraform -chdir=../terraform output -raw ssh_command
+terraform -chdir=terraform output -raw ssh_command
 ssh -i .ssh/kvm-lab ec2-user@<host-public-dns>
 sudo virsh list --all
 sudo virsh domifaddr vm1 --source lease
@@ -475,8 +662,8 @@ Terraform destruction terminates the host and deletes its root EBS volume, VPC r
 Alternatively, run Terraform directly:
 
 ```
-cd terraform
-terraform destroy
+terraform -chdir=terraform plan -destroy
+terraform -chdir=terraform destroy
 ```
 
 Review the plan before confirming. Destroy the lab when it is not in use to avoid EC2 and EBS charges.

@@ -1,0 +1,224 @@
+---
+- name: Provision the KVM host and guests
+  hosts: kvm_hosts
+  become: true
+  gather_facts: true
+
+  vars:
+    libvirt_images_dir: /var/lib/libvirt/images
+    ubuntu_image_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+    ubuntu_image_checksum_url: https://cloud-images.ubuntu.com/noble/current/SHA256SUMS
+    ubuntu_base_image: "{{ libvirt_images_dir }}/noble-server-cloudimg-amd64.img"
+    guest_admin_user: lab
+    kvm_guests:
+      - name: vm1
+        memory_mb: 2048
+        vcpus: 2
+        disk_size: 20G
+      - name: vm2
+        memory_mb: 2048
+        vcpus: 2
+        disk_size: 20G
+
+  tasks:
+    - name: Verify the host is Red Hat Enterprise Linux 9
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == "RedHat"
+          - ansible_facts.distribution_major_version == "9"
+        fail_msg: "This automation requires the Terraform-provisioned RHEL 9 host."
+
+    - name: Count virtualization CPU flags
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -Eoc
+          - (vmx|svm)
+          - /proc/cpuinfo
+      register: virtualization_flags
+      changed_when: false
+      failed_when: false
+
+    - name: Verify nested virtualization is available
+      ansible.builtin.assert:
+        that:
+          - virtualization_flags.stdout | int > 0
+        fail_msg: "No virtualization CPU flags were found. Confirm the EC2 type supports nested virtualization."
+
+    - name: Install KVM and libvirt packages
+      ansible.builtin.dnf:
+        name:
+          - qemu-kvm
+          - libvirt
+          - libvirt-client
+          - libvirt-daemon-config-network
+          - virt-install
+          - libguestfs-tools
+          - curl
+        state: present
+        update_cache: true
+
+    - name: Enable and start libvirt
+      ansible.builtin.service:
+        name: libvirtd
+        enabled: true
+        state: started
+
+    - name: Add the login user to the libvirt group
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: libvirt
+        append: true
+
+    - name: Check for the KVM device
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: kvm_device
+
+    - name: Require the KVM device
+      ansible.builtin.assert:
+        that: kvm_device.stat.exists
+        fail_msg: "/dev/kvm is missing. Nested virtualization is not active on this EC2 instance."
+
+    - name: Check whether the default libvirt network is defined
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-info
+          - default
+      register: default_network
+      changed_when: false
+      failed_when: false
+
+    - name: Define the default libvirt network
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-define
+          - /usr/share/libvirt/networks/default.xml
+      when: default_network.rc != 0
+      changed_when: true
+
+    - name: Read the default libvirt network state
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-info
+          - default
+      register: default_network_state
+      changed_when: false
+
+    - name: Start the default libvirt network
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-start
+          - default
+      when: "'Active:         yes' not in default_network_state.stdout"
+
+    - name: Enable default network autostart
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - net-autostart
+          - default
+      when: "'Autostart:      yes' not in default_network_state.stdout"
+
+    - name: Create the host SSH directory
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/.ssh"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0700"
+
+    - name: Create an SSH key for host-to-guest access
+      ansible.builtin.command:
+        argv:
+          - ssh-keygen
+          - -t
+          - ed25519
+          - -N
+          - ""
+          - -f
+          - "/home/{{ ansible_user }}/.ssh/id_ed25519"
+      args:
+        creates: "/home/{{ ansible_user }}/.ssh/id_ed25519"
+      become_user: "{{ ansible_user }}"
+
+    - name: Read the host public key
+      ansible.builtin.slurp:
+        src: "/home/{{ ansible_user }}/.ssh/id_ed25519.pub"
+      register: host_public_key
+
+    - name: Set the guest public key
+      ansible.builtin.set_fact:
+        guest_ssh_public_key: "{{ host_public_key.content | b64decode | trim }}"
+
+    - name: Ensure the libvirt image directory exists
+      ansible.builtin.file:
+        path: "{{ libvirt_images_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0711"
+
+    - name: Download the Ubuntu 24.04 cloud image
+      ansible.builtin.get_url:
+        url: "{{ ubuntu_image_url }}"
+        dest: "{{ ubuntu_base_image }}"
+        owner: root
+        group: root
+        mode: "0644"
+        checksum: "sha256:{{ ubuntu_image_checksum_url }}"
+
+    - name: Restore SELinux labels on libvirt images
+      ansible.builtin.command:
+        argv:
+          - restorecon
+          - -R
+          - "{{ libvirt_images_dir }}"
+      changed_when: false
+
+    - name: Read available operating system variants
+      ansible.builtin.command:
+        argv:
+          - osinfo-query
+          - os
+      register: os_variants
+      changed_when: false
+
+    - name: Select the newest available Ubuntu variant
+      ansible.builtin.set_fact:
+        ubuntu_os_variant: "{{ 'ubuntu24.04' if 'ubuntu24.04' in os_variants.stdout else 'ubuntu22.04' }}"
+
+    - name: Create and start the KVM guests
+      ansible.builtin.include_tasks: tasks/create_guest.yml
+      loop: "{{ kvm_guests }}"
+      loop_control:
+        loop_var: guest
+        label: "{{ guest.name }}"
+
+    - name: Wait for guest DHCP leases
+      ansible.builtin.command:
+        argv:
+          - virsh
+          - domifaddr
+          - "{{ item.name }}"
+          - --source
+          - lease
+      loop: "{{ kvm_guests }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: guest_addresses
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: "'192.168.122.' in guest_addresses.stdout"
+
+    - name: Show guest addresses
+      ansible.builtin.debug:
+        msg: "{{ item.item.name }}: {{ item.stdout_lines | select('search', '192.168.122.') | list }}"
+      loop: "{{ guest_addresses.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"

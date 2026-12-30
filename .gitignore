@@ -1,0 +1,11 @@
+/.DS_Store
+/.env
+/.ssh/
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/*.tfplan
+terraform/crash.log
+terraform/crash.*.log
+terraform/terraform.tfvars
+ansible/inventory.ini

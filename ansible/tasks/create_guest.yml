@@ -1,0 +1,90 @@
+---
+- name: "Check whether {{ guest.name }} exists"
+  ansible.builtin.command:
+    argv:
+      - virsh
+      - dominfo
+      - "{{ guest.name }}"
+  register: guest_definition
+  changed_when: false
+  failed_when: false
+
+- name: "Create the {{ guest.name }} overlay disk"
+  ansible.builtin.command:
+    argv:
+      - qemu-img
+      - create
+      - -f
+      - qcow2
+      - -F
+      - qcow2
+      - -b
+      - "{{ ubuntu_base_image }}"
+      - "{{ libvirt_images_dir }}/{{ guest.name }}.qcow2"
+      - "{{ guest.disk_size }}"
+  args:
+    creates: "{{ libvirt_images_dir }}/{{ guest.name }}.qcow2"
+  when: guest_definition.rc != 0
+
+- name: "Write cloud-init data for {{ guest.name }}"
+  ansible.builtin.template:
+    src: guest-user-data.yml.j2
+    dest: "{{ libvirt_images_dir }}/{{ guest.name }}-user-data.yml"
+    owner: root
+    group: root
+    mode: "0600"
+  vars:
+    guest_name: "{{ guest.name }}"
+  when: guest_definition.rc != 0
+
+- name: "Restore the {{ guest.name }} image labels"
+  ansible.builtin.command:
+    argv:
+      - restorecon
+      - -R
+      - "{{ libvirt_images_dir }}/{{ guest.name }}.qcow2"
+      - "{{ libvirt_images_dir }}/{{ guest.name }}-user-data.yml"
+  changed_when: false
+  when: guest_definition.rc != 0
+
+- name: "Define and start {{ guest.name }}"
+  ansible.builtin.command:
+    argv:
+      - virt-install
+      - --connect
+      - qemu:///system
+      - --name
+      - "{{ guest.name }}"
+      - --memory
+      - "{{ guest.memory_mb | string }}"
+      - --vcpus
+      - "{{ guest.vcpus | string }}"
+      - --disk
+      - "path={{ libvirt_images_dir }}/{{ guest.name }}.qcow2,format=qcow2"
+      - --import
+      - --os-variant
+      - "{{ ubuntu_os_variant }}"
+      - --network
+      - network=default
+      - --cloud-init
+      - "user-data={{ libvirt_images_dir }}/{{ guest.name }}-user-data.yml"
+      - --autostart
+      - --noautoconsole
+  when: guest_definition.rc != 0
+
+- name: "Check the power state of {{ guest.name }}"
+  ansible.builtin.command:
+    argv:
+      - virsh
+      - domstate
+      - "{{ guest.name }}"
+  register: guest_state
+  changed_when: false
+
+- name: "Start {{ guest.name }}"
+  ansible.builtin.command:
+    argv:
+      - virsh
+      - start
+      - "{{ guest.name }}"
+  when: guest_state.stdout | trim != "running"

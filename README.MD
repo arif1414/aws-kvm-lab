@@ -18,6 +18,18 @@ An infrastructure-as-code portfolio project that builds a nested KVM virtualizat
 
 For the command-by-command learning exercise and troubleshooting notes, see [KVM_Lab_on_AWS_EC2.MD](KVM_Lab_on_AWS_EC2.MD).
 
+## Three Ways to Build the Lab
+
+Choose the approach that matches your learning goal:
+
+| Method | Best for | What you run |
+| --- | --- | --- |
+| [1. Fully manual](#method-1-fully-manual) | Learning every AWS, KVM, libvirt, cloud-init and VM command | Follow the detailed manual lab from beginning to end |
+| [2. Terraform and Ansible](#method-2-terraform-and-ansible) | Learning infrastructure as code and configuration management as separate stages | Run Terraform first, then run Ansible |
+| [3. End-to-end shell automation](#method-3-end-to-end-shell-automation) | Reproducible one-command deployment or demonstration | Run `./scripts/deploy-lab.sh` |
+
+All three methods produce the same general outcome: one RHEL 9 KVM host on AWS and two Ubuntu 24.04 guests behind libvirt NAT. Do not mix the fully manual method with either Terraform-managed method for the same AWS resources.
+
 ## Architecture
 
 ```mermaid
@@ -72,7 +84,9 @@ kvm-lab/
 ├── KVM_Lab_on_AWS_EC2.MD
 ├── .env.example
 ├── scripts/
-│   └── create-key-pair.sh
+│   ├── create-key-pair.sh
+│   ├── deploy-lab.sh
+│   └── destroy-lab.sh
 ├── terraform/
 │   ├── main.tf
 │   ├── outputs.tf
@@ -90,7 +104,7 @@ kvm-lab/
 
 ## Prerequisites
 
-Install and configure:
+For the Terraform and Ansible methods, install and configure:
 
 - AWS CLI v2
 - Terraform 1.6 or newer
@@ -114,7 +128,19 @@ Set `TF_VAR_allowed_ssh_cidr` in `.env` to the address returned by `curl`, follo
 
 ## Create the Full Lab
 
-### 1. Review the Environment
+### Method 1: Fully Manual
+
+Use the [complete manual lab](KVM_Lab_on_AWS_EC2.MD) to create the AWS host, install KVM, configure libvirt, build both guests and practice their lifecycle one command at a time.
+
+This method is best when the objective is to understand each component before automating it. The manual includes console and AWS CLI instructions, virtualization checks, storage and networking operations, troubleshooting, and cleanup.
+
+If you choose the manual method, follow that guide directly and do not continue with Methods 2 or 3 for the same lab resources.
+
+### Method 2: Terraform and Ansible
+
+Use this method to run infrastructure provisioning and host configuration as two visible stages. Terraform creates the AWS resources and generated inventory; Ansible configures KVM and creates both guests.
+
+#### 1. Review the Environment
 
 Confirm that `.env` provides:
 
@@ -138,7 +164,7 @@ aws sts get-caller-identity --profile "${AWS_PROFILE}"
 
 Do not use `0.0.0.0/0` for SSH access, and never commit `.env`.
 
-### 2. Create the SSH Key Pair
+#### 2. Create the SSH Key Pair
 
 Generate the local Ed25519 key pair at the paths configured in `.env`:
 
@@ -148,7 +174,7 @@ bash scripts/create-key-pair.sh
 
 The script preserves an existing private key and reconstructs its public key if necessary. Terraform uploads only the public key to AWS and creates the matching EC2 key pair.
 
-### 3. Create the AWS Infrastructure
+#### 3. Create the AWS Infrastructure
 
 Initialize Terraform and review the proposed resources:
 
@@ -171,7 +197,7 @@ Display the generated connection command:
 terraform -chdir=terraform output -raw ssh_command
 ```
 
-### 4. Provision KVM and Create the Guests
+#### 4. Provision KVM and Create the Guests
 
 Terraform can finish while the EC2 console still shows **Initializing** for its status checks. Wait until both EC2 system and instance status checks pass before running Ansible:
 
@@ -202,6 +228,37 @@ The playbook is idempotent. It can be run again to restore host configuration an
 ```bash
 ansible-playbook -i ansible/inventory.ini ansible/site.yml
 ```
+
+### Method 3: End-to-End Shell Automation
+
+After creating and reviewing `.env`, run the complete Terraform and Ansible workflow with one command:
+
+```bash
+./scripts/deploy-lab.sh
+```
+
+The script:
+
+1. Verifies the required AWS, Terraform, Ansible and SSH tools.
+2. Loads `.env` and validates its required values.
+3. Verifies the configured AWS profile.
+4. Creates or reuses the project-local SSH key pair.
+5. Initializes, formatting-checks and validates Terraform.
+6. Displays a Terraform plan and asks for explicit confirmation.
+7. Applies the plan and waits for both EC2 status checks.
+8. Retries the Ansible connectivity test until SSH is ready.
+9. Runs the playbook to install KVM and create `vm1` and `vm2`.
+10. Prints the Terraform outputs.
+
+The script is safe to rerun because Terraform and the Ansible playbook reconcile existing resources. It automates the commands in Method 2 rather than creating a different environment.
+
+To run non-interactively:
+
+```bash
+./scripts/deploy-lab.sh --auto-approve
+```
+
+`--auto-approve` can create billable resources without another prompt. Review `.env` and use it only when intentional.
 
 ## Verify the Lab
 
@@ -278,6 +335,26 @@ ansible-playbook -i ansible/inventory.ini ansible/site.yml
 
 Terraform destruction terminates the EC2 instance and deletes its root EBS volume, VPC, subnet, internet gateway, route table, security group and EC2 key pair.
 
+### Automated Destruction
+
+From the project root, run:
+
+```bash
+./scripts/destroy-lab.sh
+```
+
+The script verifies the AWS profile, initializes Terraform, displays a destroy plan and requires you to type `destroy` before deleting resources. After successful destruction, it removes the generated Ansible inventory but retains the project-local SSH key pair.
+
+For non-interactive destruction:
+
+```bash
+./scripts/destroy-lab.sh --auto-approve
+```
+
+`--auto-approve` permanently deletes the resources in the Terraform destroy plan without another prompt.
+
+### Manual Terraform Destruction
+
 From the project root, review the destruction plan:
 
 ```bash
@@ -334,7 +411,8 @@ terraform -chdir=terraform init -backend=false
 terraform -chdir=terraform validate
 ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i 'localhost,' --syntax-check ansible/site.yml
 bash -n .env.example scripts/create-key-pair.sh
-shellcheck scripts/create-key-pair.sh
+bash -n scripts/deploy-lab.sh
+shellcheck scripts/*.sh
 ```
 
 Infrastructure and guest verification is intentionally separate from CI because it requires an AWS account and incurs cost. Use the commands in [Verify the Lab](#verify-the-lab) after deployment.

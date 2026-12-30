@@ -38,7 +38,7 @@ jobs:
       - name: Check shell syntax
         run: |
           bash -n .env.example
-          bash -n scripts/create-key-pair.sh
+          bash -n scripts/*.sh
 
       - name: Run ShellCheck
-        run: shellcheck scripts/create-key-pair.sh
+        run: shellcheck scripts/*.sh

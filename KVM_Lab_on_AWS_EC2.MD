@@ -404,6 +404,14 @@ The [`terraform/`](terraform/) configuration creates:
 
 The [`ansible/`](ansible/) playbook installs and validates KVM, starts libvirt's NAT network, downloads the Ubuntu 24.04 cloud image, and idempotently creates `vm1` and `vm2` as 2-vCPU, 2-GiB guests. It also creates an SSH key on the KVM host and authorizes it for the `lab` user in both guests.
 
+After configuring `.env`, the complete Terraform and Ansible workflow can be run with:
+
+```
+./scripts/deploy-lab.sh
+```
+
+The script displays the Terraform plan and requires confirmation before creating or changing AWS resources. The remaining commands in this section show the same process step by step.
+
 ### Prerequisites
 
 - Terraform 1.6 or newer
@@ -459,6 +467,12 @@ The last SSH command is run from the KVM host because the guests are on libvirt'
 ### Destroy the lab
 
 Terraform destruction terminates the host and deletes its root EBS volume, VPC resources, security group and EC2 key pair:
+
+```
+./scripts/destroy-lab.sh
+```
+
+Alternatively, run Terraform directly:
 
 ```
 cd terraform
